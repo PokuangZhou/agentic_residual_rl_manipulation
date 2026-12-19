@@ -1,0 +1,43 @@
+{
+ "robot": "rebot",
+ "task": "P12",
+ "split": "train",
+ "per_family": 640,
+ "families": [
+  "loose",
+  "pickup",
+  "inhand",
+  "partial",
+  "near"
+ ],
+ "fine_families": "gear+nut",
+ "stats": {
+  "loose": {
+   "n": 640,
+   "attempts": 640,
+   "cpu_s": 10.800000000000002
+  },
+  "pickup": {
+   "n": 640,
+   "attempts": 855,
+   "cpu_s": 59.39999999999999
+  },
+  "inhand": {
+   "n": 640,
+   "attempts": 640,
+   "cpu_s": 17.900000000000006
+  },
+  "partial": {
+   "n": 640,
+   "attempts": 984,
+   "cpu_s": 686.9
+  },
+  "near": {
+   "n": 640,
+   "attempts": 763,
+   "cpu_s": 121.2
+  }
+ },
+ "wall_s": 57.9,
+ "workers": 20
+}

@@ -1,0 +1,9 @@
+# created by setup.sh
+.venv/
+thirdparty/
+# training / evaluation outputs
+pose_predictor/runs/
+MUJOCO_LOG.TXT
+__pycache__/
+*.egg-info/
+.pytest_cache/

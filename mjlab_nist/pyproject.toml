@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nist-mjlab"
+version = "0.1.0"
+description = "AssembleNIST rod/peg/gear assembly RL on GPU (mjlab + MuJoCo Warp), original PPO + SGS"
+requires-python = ">=3.10,<3.14"
+dependencies = ["mjlab==1.6.1", "mujoco==3.11.0", "mujoco-warp==3.11.0", "torch>=2.7", "tensorboard", "imageio[ffmpeg]", "matplotlib", "assemblenist"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["nist_mjlab*"]

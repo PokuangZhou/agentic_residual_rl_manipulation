@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pose-predictor"
+version = "0.1.0"
+description = "Part-pose estimation from RGB cameras (and tactile) for the frozen NIST assembly policies (mjlab / MuJoCo Warp)"
+requires-python = ">=3.10"
+dependencies = ["mujoco>=3.3", "mujoco-warp", "warp-lang", "torch", "torchvision", "numpy"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["pose_predictor*"]
+
+[tool.setuptools.package-data]
+pose_predictor = ["data/*.json"]
