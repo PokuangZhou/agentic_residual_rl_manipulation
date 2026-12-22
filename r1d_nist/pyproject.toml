@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "r1d_nist"
+version = "0.1.0"
+description = "Unitree R1D model, IK and reachability studies for the AssembleNIST peg / rod / gear tasks"
+requires-python = ">=3.10"
+
+[tool.setuptools.packages.find]
+include = ["r1d_nist*"]

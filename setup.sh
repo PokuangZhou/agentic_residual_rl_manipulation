@@ -3,7 +3,7 @@
 #   1. checks that the NVIDIA driver supports CUDA 13 (torch 2.15 and warp-lang 1.20.1 are CUDA 13 builds)
 #   2. clones the two upstream repos the simulator needs into thirdparty/, at the pinned commits
 #   3. creates a Python 3.12 virtual environment in .venv (with uv) and installs the pinned packages
-#   4. installs the four local packages in editable mode and checks that everything imports
+#   4. installs the five local packages in editable mode and checks that everything imports
 # Activate the environment afterwards with:  source .venv/bin/activate
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -39,10 +39,10 @@ source .venv/bin/activate
 uv pip install -r requirements-lock.txt
 
 # 4. local packages
-uv pip install --no-deps -e thirdparty/assembly-nist -e mjlab_nist -e simple_tactile -e pose_predictor
+uv pip install --no-deps -e thirdparty/assembly-nist -e mjlab_nist -e simple_tactile -e pose_predictor -e r1d_nist
 python - <<'EOF'
 import torch, warp, mujoco, mujoco_warp, mjlab
-import assembly_policy, nist_mjlab, simple_tactile, pose_predictor
+import assembly_policy, nist_mjlab, simple_tactile, pose_predictor, r1d_nist
 print(f"torch {torch.__version__}, CUDA available: {torch.cuda.is_available()}, "
       f"GPU: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else '-'}")
 print("setup OK")

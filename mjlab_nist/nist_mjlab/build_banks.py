@@ -20,8 +20,8 @@ import numpy as np
 from assembly_policy.sim.env import EnvConfig
 from assembly_policy.sim.scene import PhysicsConfig
 
-from .robots import ROBOTS, get_robot
-from .tasks import resolve_tasks
+from .robots import get_robot
+from .tasks import resolve_tasks, with_arms
 
 FAMILIES = ("loose", "pickup", "inhand", "partial", "near")
 
@@ -72,7 +72,7 @@ def build(robot, task, split, per_family, pool, workers, out, fine):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--robot", default="franka", choices=ROBOTS)
+    ap.add_argument("--robot", default="franka", help="franka, rebot or rebot@X (base at x = X m)")
     ap.add_argument("--tasks", default="pegs+rods+gears")
     ap.add_argument("--per-family", type=int, default=640, help="training states per (task, family)")
     ap.add_argument("--eval-per-family", type=int, default=128, help="evaluation states per (task, family)")
@@ -83,7 +83,7 @@ def main(argv=None):
     out = Path(a.out or get_robot(a.robot).bank_dir)
     out.mkdir(parents=True, exist_ok=True)
     with Pool(a.workers) as pool:
-        for task in resolve_tasks(a.tasks):
+        for task in with_arms(resolve_tasks(a.tasks), get_robot(a.robot)):
             build(a.robot, task, "train", a.per_family, pool, a.workers, out, a.fine_families)
             build(a.robot, task, "eval", a.eval_per_family, pool, a.workers, out, a.fine_families)
 

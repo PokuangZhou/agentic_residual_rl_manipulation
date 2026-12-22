@@ -36,9 +36,9 @@ from assembly_policy.sim.resets import FAMILIES
 from assembly_policy.train import Trainer, load_banks
 
 from .env import OVERFLOW_NAMES, GpuVecEnv
-from .robots import ROBOTS, get_robot, parse_scales
+from .robots import get_robot, parse_scales
 from .robots.learner import RobotPointTables, prev_arm_slice, robot_collect
-from .tasks import BANK_DIR, PROJECT_ROOT, resolve_tasks
+from .tasks import BANK_DIR, PROJECT_ROOT, resolve_tasks, with_arms
 
 
 def parse(argv=None):
@@ -46,7 +46,7 @@ def parse(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--tasks", default="pegs", help="pegs (default), rods, ins8, gears, or a '+'-separated list")
-    ap.add_argument("--robot", default="franka", choices=ROBOTS, help="franka (the original) or rebot (B601-DM)")
+    ap.add_argument("--robot", default="franka", help="franka (the original), rebot (B601-DM) or rebot@X (base at x = X m)")
     ap.add_argument("--bank-dir", default=None, help="reset banks (default: data/banks, data/banks_rebot for rebot)")
     ap.add_argument("--envs", type=int, default=8192)
     ap.add_argument("--iters", type=int, default=10000)
@@ -111,7 +111,7 @@ class GpuTrainer(Trainer):
     def __init__(self, a):    # mirrors Trainer.__init__ (simulator and task registry replaced)
         self.a = a
         self.dev = torch.device(a.device)
-        self.tasks = resolve_tasks(a.tasks)
+        self.tasks = with_arms(resolve_tasks(a.tasks), get_robot(a.robot))    # two-arm robots: each task per arm
         self.run = Path(a.run_dir)
         self.run.mkdir(parents=True, exist_ok=True)
         self.bank_S, self.bank_T, self.bank_F = load_banks(self.tasks, a.bank_dir, a.bank_per_family)

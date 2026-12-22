@@ -52,6 +52,7 @@ def _zero_acc(n_arm: int, viol: wp.array(dtype=int), bad: wp.array(dtype=int), t
 @wp.kernel
 def _accumulate(qpos: wp.array2d(dtype=float), qvel: wp.array2d(dtype=float), qacc: wp.array2d(dtype=float),
                 ctrl: wp.array2d(dtype=float), arm_q: wp.array(dtype=int), arm_d: wp.array(dtype=int),
+                arm_c: wp.array(dtype=int),
                 kp: wp.array(dtype=float), kd: wp.array(dtype=float), tlim: wp.array(dtype=float),
                 vlim: wp.array(dtype=float), nv: int, n_arm: int,
                 viol: wp.array(dtype=int), bad: wp.array(dtype=int), tau_sum: wp.array2d(dtype=float)):
@@ -61,7 +62,7 @@ def _accumulate(qpos: wp.array2d(dtype=float), qvel: wp.array2d(dtype=float), qa
         qd = qvel[w, arm_d[i]]
         if wp.abs(qd) > vlim[i]:
             viol[w] = 1
-        tau = wp.clamp(kp[i] * (ctrl[w, i] - q) - kd[i] * qd, -tlim[i], tlim[i])
+        tau = wp.clamp(kp[i] * (ctrl[w, arm_c[i]] - q) - kd[i] * qd, -tlim[i], tlim[i])
         if wp.isfinite(tau):
             tau_sum[w, i] = tau_sum[w, i] + tau
     for j in range(nv):
@@ -224,14 +225,24 @@ class NistGpuEnv:
         self.scene.initialize(self.sim.mj_model, self.sim.model, self.sim.data)
         self.tables.expand(self.sim)
         m = self.mj_model = self.sim.mj_model
-        # ---- indices (same layout as the original: n arm + 2 finger + free part; n = 7 for the Franka)
         jid = lambda name: mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, name)
+        rb = self.robot
+        self.dual = rb.dual
+        if self.dual:
+            if tactile is not None or cameras is not None:
+                raise NotImplementedError("tactile / cameras are not wired for two-arm robots yet")
+            self._init_dual(m, jid)
+        # ---- indices (same layout as the original: n arm + 2 finger + free part; n = 7 for the Franka)
         self.arm_q = [int(m.jnt_qposadr[jid(f"robot/joint{i + 1}")]) for i in range(n)]
         self.arm_d = [int(m.jnt_dofadr[jid(f"robot/joint{i + 1}")]) for i in range(n)]
         self.fing_q = [int(m.jnt_qposadr[jid(f"robot/finger_joint{i + 1}")]) for i in range(2)]
         pq, pd = int(m.jnt_qposadr[jid("part/part_free")]), int(m.jnt_dofadr[jid("part/part_free")])
-        assert self.arm_q == list(range(n)) and self.fing_q == [n, n + 1] and pq == n + 2 and pd == n + 2 \
-            and m.nq == n + 9 and m.nv == n + 8 and m.nu == n + 1
+        if self.dual:     # + the other arm (7) and its fingers (2), before the part
+            assert self.arm_q == list(range(n)) and self.fing_q == [n, n + 1] and pq == n + 11 and pd == n + 11 \
+                and m.nq == n + 18 and m.nv == n + 17 and m.nu == n + 9
+        else:
+            assert self.arm_q == list(range(n)) and self.fing_q == [n, n + 1] and pq == n + 2 and pd == n + 2 \
+                and m.nq == n + 9 and m.nv == n + 8 and m.nu == n + 1
         self.pq = pq                      # part position qpos[pq:pq+3], quaternion qpos[pq+3:pq+7]
         self.nq, self.nv = m.nq, m.nv
         self.jlo = torch.as_tensor(m.jnt_range[[jid(f"robot/joint{i + 1}") for i in range(n)], 0], device=dev)
@@ -244,18 +255,26 @@ class NistGpuEnv:
         if len(sc) and len(sc) != n:
             raise ValueError(f"action_scale_joints has {len(sc)} values; the {self.robot.name} arm has {n} joints")
         self.scale = torch.as_tensor(np.asarray(sc, float) if len(sc) else np.full(n, self.ecfg.action_scale), device=dev)
-        rb = self.robot
         self.vlim = torch.as_tensor(np.asarray(rb.velocity_limit) * self.ecfg.velocity_limit_scale, device=dev)
+        self.act_clip = torch.as_tensor(np.asarray(rb.action_clip, float) if len(rb.action_clip) else np.full(n, np.inf),
+                                        device=dev)
         self.tlim = torch.as_tensor(np.asarray(rb.torque_limit, float), device=dev)
         # the servo gains of the compiled model are the ones the torque bookkeeping assumes
         assert np.allclose(m.actuator_gainprm[:n, 0], rb.kp) and np.allclose(-m.actuator_biasprm[:n, 2], rb.kd)
         f32 = lambda x: wp.array(np.asarray(x, np.float32), dtype=float, device=device)
-        self._w_const = dict(arm_q=wp.array(np.asarray(self.arm_q, np.int32), dtype=int, device=device),
-                             arm_d=wp.array(np.asarray(self.arm_d, np.int32), dtype=int, device=device),
-                             kp=f32(rb.kp), kd=f32(rb.kd), tlim=f32(rb.torque_limit), vlim=f32(self.vlim.cpu().numpy()))
+        i32 = lambda x: wp.array(np.asarray(x, np.int32), dtype=int, device=device)
+        if self.dual:     # bookkeeping over both arms' chains: lift, waist, right arm 7, left arm 7
+            acc = self._acc
+            self._w_const = dict(arm_q=i32(acc["q"]), arm_d=i32(acc["d"]), arm_c=i32(acc["c"]), kp=f32(acc["kp"]),
+                                 kd=f32(acc["kd"]), tlim=f32(acc["tlim"]), vlim=f32(acc["vlim"]))
+        else:
+            self._w_const = dict(arm_q=i32(self.arm_q), arm_d=i32(self.arm_d), arm_c=i32(range(n)),
+                                 kp=f32(rb.kp), kd=f32(rb.kd), tlim=f32(rb.torque_limit),
+                                 vlim=f32(self.vlim.cpu().numpy()))
+        self.n_acc = len(self._w_const["arm_q"])
         self._viol = wp.zeros(self.N, dtype=int, device=device)
         self._bad = wp.zeros(self.N, dtype=int, device=device)
-        self._tau = wp.zeros((self.N, n), dtype=float, device=device)
+        self._tau = wp.zeros((self.N, self.n_acc), dtype=float, device=device)
         # ---- task geometry for success; keypoint sets of the part's symmetric poses (set 0: the part's own frame)
         kp_l, goal = [], []
         nk = max(len(TASKS[t].keypoints) for t in self.task_names)
@@ -272,6 +291,7 @@ class NistGpuEnv:
         self.kp_local = self.kp_sym[:, 0]
         self.kp_goal = torch.as_tensor(np.stack(goal), device=dev)
         self.fk = make_fk(m, rb.name, n, device=dev)
+        self.fk_l = make_fk(m, rb.name, n, device=dev, arm_prefix="l_") if self.dual else None
         self.finger_open = rb.finger_open
         # ---- torch views of the simulation state (zero copy)
         d = self.sim.wp_data
@@ -282,6 +302,7 @@ class NistGpuEnv:
         self.nacon_t, self.nefc_t = wp.to_torch(d.nacon), wp.to_torch(d.nefc)
         # ---- per-env MDP state
         self.task = torch.zeros(self.N, dtype=torch.long, device=dev)
+        self.side = torch.zeros(self.N, dtype=torch.long, device=dev)       # two-arm robots: 0 right, 1 left
         self.t = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.prev_action = torch.zeros(self.N, rb.act_dim, device=dev)
         self.grip_cmd = torch.zeros(self.N, dtype=torch.float64, device=dev)
@@ -300,19 +321,96 @@ class NistGpuEnv:
             self.tactile = TactileSensor(tactile, m, self.sim.wp_model, self.sim.wp_data, device=device)
         self.obs_keys = OBS_KEYS + (("tactile",) if self.tactile is not None else ())
         self.cameras = cameras.build(self) if cameras is not None else None
+        if self.dual:
+            # the model's zero pose has the lift down and both arms through the table: the default state (graph
+            # warm-up, worlds reset after a divergence) is the right arm at home and the left arm at its hold pose
+            q0 = self.qpos0.clone()
+            home = torch.as_tensor(np.asarray(rb.home_q, np.float32), device=dev)
+            hold = torch.as_tensor(np.asarray(get_robot(f"{rb.name}:right").hold_q, np.float32), device=dev)
+            q0[self.chain_q[0]] = home
+            q0[self.other_q[0]] = hold
+            self.qpos0 = q0
+            self.qpos[:] = q0
+            self.ctrl[:, self.chain_c[0]] = home
+            self.ctrl[:, self.other_c[0]] = hold
+            self.ctrl[:, self.grip_c] = 0.0
         self._capture()
+        self.overflow_t.zero_()          # the warm-up / capture steps are not episodes
+
+    # --------------------------------------------------------------------------------------------- two arms
+    def _init_dual(self, m, jid):
+        """Index tables of a two-arm robot (nist_mjlab.robots.r1d, right view): per side (0 right, 1 left) the policy
+        chain (lift, waist, arm), the fingers, the chain's and gripper's actuators and the per-side joint limits; the
+        bookkeeping set of the substep kernel (both arms); per task its side ("@L": left)."""
+        from .robots.r1d import side_of_task, waist_range
+        n, dev, rb = self.n_arm, self.dev, self.robot
+        aid = lambda name: mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_ACTUATOR, name)
+        chain = [[f"joint{i + 1}" for i in range(n)], ["joint1", "joint2"] + [f"l_joint{i + 3}" for i in range(n - 2)]]
+        acts = [[f"actuator{i + 1}" for i in range(n)], ["actuator1", "actuator2"] + [f"l_actuator{i + 3}"
+                                                                                       for i in range(n - 2)]]
+        fing = [["finger_joint1", "finger_joint2"], ["l_finger_joint1", "l_finger_joint2"]]
+        grips = ["actuator10", "l_actuator10"]
+        T = lambda x: torch.as_tensor(np.asarray(x), dtype=torch.long, device=dev)
+        self.chain_q = T([[m.jnt_qposadr[jid("robot/" + j)] for j in c] for c in chain])          # (2, n)
+        self.chain_d = T([[m.jnt_dofadr[jid("robot/" + j)] for j in c] for c in chain])
+        self.chain_c = T([[aid("robot/" + a) for a in c] for c in acts])
+        self.fing_qi = T([[m.jnt_qposadr[jid("robot/" + j)] for j in f] for f in fing])            # (2, 2)
+        self.grip_c = T([aid("robot/" + g) for g in grips])                                         # (2,)
+        assert (self.chain_c >= 0).all() and (self.grip_c >= 0).all()
+        # the other arm of each side: its 7 joints and actuators, its gripper actuator
+        self.other_q = self.chain_q.flip(0)[:, 2:]
+        self.other_c = self.chain_c.flip(0)[:, 2:]
+        self.other_grip_c = self.grip_c.flip(0)
+        lo = np.array([[m.jnt_range[jid("robot/" + j)][0] for j in c] for c in chain])
+        hi = np.array([[m.jnt_range[jid("robot/" + j)][1] for j in c] for c in chain])
+        for k, side in enumerate(("right", "left")):       # the working arm's waist range (robots.r1d.waist_range)
+            lo[k, 1], hi[k, 1] = waist_range(side)
+        self.jlo_side = torch.as_tensor(lo, device=dev)
+        self.jhi_side = torch.as_tensor(hi, device=dev)
+        for c in self.chain_c.cpu().numpy():
+            assert np.allclose(m.actuator_gainprm[c, 0], rb.kp) and np.allclose(-m.actuator_biasprm[c, 2], rb.kd)
+        # substep bookkeeping over lift, waist, right arm, left arm (16 joints); per side the chain's columns
+        cq = self.chain_q.cpu().numpy()
+        acc_q = list(cq[0]) + list(cq[1, 2:])
+        self.acc_cols = T([list(range(n)), [0, 1] + list(range(n, n + n - 2))])
+        kp, kd, tl, vl = (np.r_[np.asarray(x, float), np.asarray(x, float)[2:]] for x in
+                          (rb.kp, rb.kd, rb.torque_limit, np.asarray(rb.velocity_limit) * self.ecfg.velocity_limit_scale))
+        self._acc = dict(q=acc_q, d=list(self.chain_d.cpu().numpy()[0]) + list(self.chain_d.cpu().numpy()[1, 2:]),
+                         c=list(self.chain_c.cpu().numpy()[0]) + list(self.chain_c.cpu().numpy()[1, 2:]),
+                         kp=kp, kd=kd, tlim=tl, vlim=vl)
+        self.side_of_task = T([1 if side_of_task(t) == "left" else 0 for t in self.task_names])
+
+    def _chain(self, x, idx, side):
+        """Columns idx[side] of x per row: (N, k)."""
+        return x.gather(1, idx[side])
+
+    def _fk_sel(self, q, side):
+        """FK of the working arm's chain per row (q: chain values, side: 0 / 1)."""
+        fr = self.fk.forward(q)
+        if not self.dual:
+            return fr
+        fl = self.fk_l.forward(q)
+        left = side == 1
+        out = {}
+        for k in fr:
+            w = left.view(-1, *([1] * (fr[k].dim() - 1)))
+            out[k] = torch.where(w, fl[k], fr[k])
+        return out
+
+    def _twist(self, fk, qd):
+        return self.fk.tcp_twist(fk, qd)
 
     # --------------------------------------------------------------------------------------------- graph
     def _capture(self):
         m, d, c = self.sim.wp_model, self.sim.wp_data, self._w_const
 
         def control_step():
-            wp.launch(_zero_acc, dim=self.N, inputs=[self.n_arm, self._viol, self._bad, self._tau])
+            wp.launch(_zero_acc, dim=self.N, inputs=[self.n_acc, self._viol, self._bad, self._tau])
             for _ in range(self.substeps):
                 mjwarp.step(m, d)
                 wp.launch(_accumulate, dim=self.N,
-                          inputs=[d.qpos, d.qvel, d.qacc, d.ctrl, c["arm_q"], c["arm_d"], c["kp"], c["kd"], c["tlim"],
-                                  c["vlim"], self.nv, self.n_arm, self._viol, self._bad, self._tau])
+                          inputs=[d.qpos, d.qvel, d.qacc, d.ctrl, c["arm_q"], c["arm_d"], c["arm_c"], c["kp"], c["kd"],
+                                  c["tlim"], c["vlim"], self.nv, self.n_acc, self._viol, self._bad, self._tau])
                 if self.tactile is not None:     # sensor clock + a cast when a frame is due (update_hz)
                     self.tactile.update(self.pcfg.timestep)
 
@@ -339,6 +437,8 @@ class NistGpuEnv:
             tk = torch.as_tensor(task_ids, dtype=torch.long, device=self.dev)
             self.task[ids] = tk
             self.tables.apply(self.sim, ids, tk)
+            if self.dual:
+                self.side[ids] = self.side_of_task[tk]
         self.qpos[ids] = s[:, 1:1 + self.nq].float()
         self.qvel[ids] = s[:, 1 + self.nq:1 + self.nq + self.nv].float()
         self.warm[ids] = 0.0
@@ -346,7 +446,16 @@ class NistGpuEnv:
         self.prev_action[ids] = 0.0
         # latch starts consistent with the reset state: closed unless the fingers are (nearly) open (> 90 %)
         n, fo = self.n_arm, self.finger_open
-        self.grip_cmd[ids] = torch.where(s[:, 1 + n:1 + n + 2].mean(1) > round(0.9 * fo, 6), fo, self.ecfg.grip_close).double()
+        if self.dual:
+            sd = self.side[ids]
+            fing = s[:, 1:].gather(1, self.fing_qi[sd])
+            # the other arm holds its reset pose, its gripper closed
+            rows = ids[:, None]
+            self.ctrl[rows, self.other_c[sd]] = s[:, 1:].gather(1, self.other_q[sd]).float()
+            self.ctrl[ids, self.other_grip_c[sd]] = 0.0
+        else:
+            fing = s[:, 1 + n:1 + n + 2]
+        self.grip_cmd[ids] = torch.where(fing.mean(1) > round(0.9 * fo, 6), fo, self.ecfg.grip_close).double()
         self.hist[ids] = self._proprio(ids)[:, None, :]
         if self.tactile is not None:    # a fresh frame of the reset state (kinematics only writes pose fields)
             self.tactile.cast(ids, kinematics=True)
@@ -356,23 +465,35 @@ class NistGpuEnv:
         qvel = self.qvel if ids is None else self.qvel[ids]
         prev = self.prev_action if ids is None else self.prev_action[ids]
         n = self.n_arm
-        q, qd = qpos[:, :n].double(), qvel[:, :n].double()
-        fk = self.fk.forward(q)
-        lin, ang = self.fk.tcp_twist(fk, qd)
+        if self.dual:
+            sd = self.side if ids is None else self.side[ids]
+            q, qd = self._chain(qpos, self.chain_q, sd).double(), self._chain(qvel, self.chain_d, sd).double()
+            fing = self._chain(qpos, self.fing_qi, sd).double()
+        else:
+            sd = None
+            q, qd = qpos[:, :n].double(), qvel[:, :n].double()
+            fing = qpos[:, n:n + 2].double()
+        fk = self._fk_sel(q, sd)
+        lin, ang = self._twist(fk, qd)
         quat = mat_to_quat(fk["tcp_R"])
         # sign relative to the gripper-down orientation (0,1,0,0), as the original
         quat = quat * torch.where(quat[:, 1:2] < 0, -1.0, 1.0)
-        prop = torch.cat([fk["tcp_p"], quat, lin, ang, q, qpos[:, n:n + 2].double(), prev.double()], 1)
+        prop = torch.cat([fk["tcp_p"], quat, lin, ang, q, fing, prev.double()], 1)
         return prop.float()
 
     def observe(self):
         """Compact observation dict (torch tensors on the device); point clouds are built on the learner."""
         n, pq = self.n_arm, self.pq
-        fk = self.fk.forward(self.qpos[:, :n])
+        if self.dual:
+            fk = self._fk_sel(self._chain(self.qpos, self.chain_q, self.side), self.side)
+            finger = self._chain(self.qpos, self.fing_qi, self.side).clone()
+        else:
+            fk = self.fk.forward(self.qpos[:, :n])
+            finger = self.qpos[:, n:n + 2].clone()
         obs = dict(proprio=self.hist.reshape(self.N, -1).clone(), task=self.task.clone(),
                    tcp_p=fk["tcp_p"].float(), tcp_R=fk["tcp_R"].float(),
                    part_p=self.qpos[:, pq:pq + 3].clone(), part_q=self.qpos[:, pq + 3:pq + 7].clone(),
-                   finger=self.qpos[:, n:n + 2].clone())
+                   finger=finger)
         if self.tactile is not None:    # latest frame (sample-and-hold between frames)
             obs["tactile"] = self.tactile.image.clone()
         return obs
@@ -381,12 +502,20 @@ class NistGpuEnv:
     def step(self, action):
         a = torch.as_tensor(action, dtype=torch.float64, device=self.dev)
         n = self.n_arm
-        q = self.qpos[:, :n].double()
-        self.ctrl[:, :n] = torch.clamp(q + self.scale * a[:, :n], self.jlo, self.jhi).float()
+        a_arm = torch.clamp(a[:, :n], -self.act_clip, self.act_clip)
         g = self.ecfg.grip_deadband
         self.grip_cmd = torch.where(a[:, n] > g, self.finger_open,
                                     torch.where(a[:, n] < -g, self.ecfg.grip_close, self.grip_cmd))
-        self.ctrl[:, n] = self.grip_cmd.float()
+        if self.dual:
+            sd = self.side
+            q = self._chain(self.qpos, self.chain_q, sd).double()
+            tgt = torch.clamp(q + self.scale * a_arm, self.jlo_side[sd], self.jhi_side[sd]).float()
+            self.ctrl.scatter_(1, self.chain_c[sd], tgt)
+            self.ctrl.scatter_(1, self.grip_c[sd][:, None], self.grip_cmd.float()[:, None])
+        else:
+            q = self.qpos[:, :n].double()
+            self.ctrl[:, :n] = torch.clamp(q + self.scale * a_arm, self.jlo, self.jhi).float()
+            self.ctrl[:, n] = self.grip_cmd.float()
         if self.graph is not None:
             wp.capture_launch(self.graph)
         else:
@@ -412,7 +541,11 @@ class NistGpuEnv:
             self.qvel[u] = 0.0
             self.warm[u] = 0.0
         tau = self.tau_t.double() / self.substeps
-        qd = self.qvel[:, :self.n_arm].double()
+        if self.dual:
+            tau = tau.gather(1, self.acc_cols[self.side])
+            qd = self._chain(self.qvel, self.chain_d, self.side).double()
+        else:
+            qd = self.qvel[:, :self.n_arm].double()
         cost = self.ecfg.cost_coef * ((a ** 2).sum(1) + ((qd / self.vlim) ** 2).sum(1) + ((tau / self.tlim) ** 2).sum(1))
         d_asm = self.assembly_distance()
         safety = viol | unstable

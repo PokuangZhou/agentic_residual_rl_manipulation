@@ -29,11 +29,39 @@ TASK_SETS = {
 BANK_DIR = Path(os.environ.get("NIST_MJLAB_BANKS", PROJECT_ROOT / "data/banks"))
 
 
+LEFT_SUFFIX = "@L"      # two-arm robots (R1D): "<task>@L" is the task done by the left arm
+
+
+def register_left(name: str) -> None:
+    """Make "<task>@L" resolve to <task>'s definition (both registries: this one and the original's)."""
+    base = name[:-len(LEFT_SUFFIX)]
+    if base in TASKS:
+        TASKS.setdefault(name, TASKS[base])
+        _ALL_TASKS.setdefault(name, _ALL_TASKS[base])
+
+
+def with_arms(names, robot) -> list[str]:
+    """For a two-arm robot, every task once per arm (right: the plain names, then left: "@L"); else unchanged."""
+    if not getattr(robot, "dual", False) or any(n.endswith(LEFT_SUFFIX) for n in names):
+        return list(names)          # one-arm robot, or the arms already given explicitly
+    left = [n + LEFT_SUFFIX for n in names if not n.endswith(LEFT_SUFFIX)]
+    for n in left:
+        register_left(n)
+    return [n for n in names if not n.endswith(LEFT_SUFFIX)] + left
+
+
 def resolve_tasks(spec: str) -> list[str]:
-    """'pegs' / 'rods' / 'ins8' / 'gears' or a '+' / ',' separated list -> validated task names."""
+    """'pegs' / 'rods' / 'ins8' / 'gears' or a '+' / ',' separated list -> validated task names ("<task>@L": the
+    task done by the left arm of a two-arm robot)."""
     names: list[str] = []
     for part in spec.replace("+", ",").split(","):
-        names += list(TASK_SETS.get(part, (part,)))
+        if part.endswith(LEFT_SUFFIX) and part[:-len(LEFT_SUFFIX)] in TASK_SETS:      # e.g. "pegs@L"
+            names += [n + LEFT_SUFFIX for n in TASK_SETS[part[:-len(LEFT_SUFFIX)]]]
+        else:
+            names += list(TASK_SETS.get(part, (part,)))
+    for n in names:
+        if n.endswith(LEFT_SUFFIX):
+            register_left(n)
     for n in names:
         if n not in TASKS:
             fam = _ALL_TASKS[n].family if n in _ALL_TASKS else None

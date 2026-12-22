@@ -25,7 +25,7 @@ from assembly_policy.sim.resets import FAMILIES
 from .env import NistGpuEnv
 from .robots import get_robot
 from .robots.learner import make_policy
-from .tasks import BANK_DIR, resolve_tasks
+from .tasks import BANK_DIR, resolve_tasks, with_arms
 
 
 def default_bank_dir(robot: str) -> str:
@@ -86,6 +86,7 @@ def main(argv=None):
     ap.add_argument("--policy", required=True, help="checkpoint (model_*.pt of this project or of AssembleNIST)")
     ap.add_argument("--tasks", default=None, help="task set / '+' list (default: the checkpoint's training tasks)")
     ap.add_argument("--bank-dir", default=None, help="default: the checkpoint robot's banks (data/banks[_rebot])")
+    ap.add_argument("--robot", default=None, help="run the policy on this robot variant (e.g. rebot@0.14; default: the checkpoint's)")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--out", required=True)
     ap.add_argument("--seeds", type=int, default=5)
@@ -97,8 +98,8 @@ def main(argv=None):
         ap.add_argument(f"--{k}", type=int, default=None, help="buffer size per world (default: env.BUFFERS)")
     a = ap.parse_args(argv)
     ck = torch.load(a.policy, map_location="cpu", weights_only=False)
-    tasks = resolve_tasks(a.tasks or ck["args"].get("tasks", "pegs"))
-    robot = ck["args"].get("robot", "franka")
+    robot = a.robot or ck["args"].get("robot", "franka")
+    tasks = with_arms(resolve_tasks(a.tasks or ck["args"].get("tasks", "pegs")), get_robot(robot))
     a.bank_dir = a.bank_dir or default_bank_dir(robot)
     pol = make_policy(a.policy, tasks, a.device, deterministic=a.deterministic)
     cfg = env_config(pol.args, 1)

@@ -60,18 +60,32 @@ class TorchFrankaFK:
 
 
 class TorchChainFK:
-    """Batched forward kinematics of a serial chain of hinge joints (any joint axes and anchors, any body frames)
-    ending in a TCP site with its own orientation; same outputs as TorchFrankaFK. Used for robots other than the
-    Franka (the Franka keeps TorchFrankaFK)."""
+    """Batched forward kinematics of a serial chain of hinge and slide joints (any joint axes and anchors, any body
+    frames) ending in a TCP site with its own orientation; same outputs as TorchFrankaFK (for a slide joint, "origins"
+    is the anchor and "axes" the sliding direction). Used for robots other than the Franka (the Franka keeps
+    TorchFrankaFK)."""
 
     def __init__(self, m: mujoco.MjModel, joints: list[str], tcp_site: str, device="cuda", dtype=torch.float64):
         jid = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, n) for n in joints]
-        assert min(jid) >= 0 and all(m.jnt_type[j] == mujoco.mjtJoint.mjJNT_HINGE for j in jid)
+        assert min(jid) >= 0 and all(m.jnt_type[j] in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE)
+                                     for j in jid)
+        self.slide = [bool(m.jnt_type[j] == mujoco.mjtJoint.mjJNT_SLIDE) for j in jid]
+        self.hinge_mask = torch.as_tensor([0.0 if sl else 1.0 for sl in self.slide], dtype=dtype, device=device)
         bodies = [int(m.jnt_bodyid[j]) for j in jid]
         for b in bodies:
             assert m.body_jntnum[b] == 1
-        for a, b in zip(bodies[:-1], bodies[1:]):
-            assert m.body_parentid[b] == a, "arm joints must form a serial chain, one joint per body"
+        # joint-free bodies between consecutive joint bodies (R1D: the pelvis between the lift and the waist) are
+        # folded into the joint body's offset from its predecessor
+        offsets = []
+        for k, b in enumerate(bodies):
+            p_b, R_b = np.asarray(m.body_pos[b], float), quat_to_mat(np.asarray(m.body_quat[b], float))
+            x = int(m.body_parentid[b])
+            while k > 0 and x != bodies[k - 1]:
+                assert x != 0 and m.body_jntnum[x] == 0, "arm joints must form a serial chain"
+                R_x = quat_to_mat(np.asarray(m.body_quat[x], float))
+                p_b, R_b = m.body_pos[x] + R_x @ p_b, R_x @ R_b
+                x = int(m.body_parentid[x])
+            offsets.append((p_b, R_b))
         tcp = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, tcp_site)
         assert tcp >= 0
         fixed, b = [], int(m.site_bodyid[tcp])          # joint-free bodies between the last arm body and the TCP
@@ -87,8 +101,8 @@ class TorchChainFK:
         mujoco.mj_kinematics(m, d)
         f = lambda x: torch.as_tensor(np.asarray(x, float), dtype=dtype, device=device)
         self.root_p, self.root_R = f(d.xpos[root]), f(d.xmat[root].reshape(3, 3))
-        self.pos = f([m.body_pos[b] for b in bodies])
-        self.rot = f(quat_to_mat(np.array([m.body_quat[b] for b in bodies])))
+        self.pos = f([o[0] for o in offsets])
+        self.rot = f(np.array([o[1] for o in offsets]))
         self.jpos = f([m.jnt_pos[j] for j in jid])
         self.jaxis = f([m.jnt_axis[j] / np.linalg.norm(m.jnt_axis[j]) for j in jid])
         self.fpos = f([m.body_pos[b] for b in fixed]) if fixed else None
@@ -113,9 +127,13 @@ class TorchChainFK:
             p = p + torch.einsum("nij,j->ni", R, self.pos[i])
             R = R @ self.rot[i]
             o = p + torch.einsum("nij,j->ni", R, self.jpos[i])           # joint anchor (fixed under rotation)
-            origins.append(o); axes.append(torch.einsum("nij,j->ni", R, a[i]))
-            R = R @ Rq[:, i]
-            p = o - torch.einsum("nij,j->ni", R, self.jpos[i])
+            ax = torch.einsum("nij,j->ni", R, a[i])
+            origins.append(o); axes.append(ax)
+            if self.slide[i]:
+                p = p + ax * q[:, i:i + 1]                               # translate along the axis
+            else:
+                R = R @ Rq[:, i]
+                p = o - torch.einsum("nij,j->ni", R, self.jpos[i])
         if self.fpos is not None:
             for i in range(len(self.fpos)):
                 p = p + torch.einsum("nij,j->ni", R, self.fpos[i])
@@ -124,13 +142,26 @@ class TorchChainFK:
         return dict(origins=torch.stack(origins, 1), axes=torch.stack(axes, 1), hand_R=R, hand_p=p, tcp_p=tcp,
                     tcp_R=R @ self.tcp_rot)
 
-    tcp_twist = staticmethod(TorchFrankaFK.tcp_twist)
+    def tcp_twist(self, fk: dict, qd: torch.Tensor):
+        """Linear and angular TCP velocity in the world frame. qd: (N, n). Hinges as TorchFrankaFK.tcp_twist; a slide
+        joint adds its axis times its speed to the linear velocity only."""
+        if not any(self.slide):
+            return TorchFrankaFK.tcp_twist(fk, qd)
+        qd = qd.to(fk["axes"].dtype)
+        qh, qs = qd * self.hinge_mask, qd * (1.0 - self.hinge_mask)
+        w = torch.einsum("nij,ni->nj", fk["axes"], qh)
+        lin = torch.einsum("ni,nij->nj", qh, torch.linalg.cross(fk["axes"], fk["tcp_p"][:, None, :] - fk["origins"]))
+        return lin + torch.einsum("nij,ni->nj", fk["axes"], qs), w
 
 
-def make_fk(m: mujoco.MjModel, robot: str, arm_dof: int, prefix: str = "robot/", device="cuda"):
+def make_fk(m: mujoco.MjModel, robot: str, arm_dof: int, prefix: str = "robot/", device="cuda", arm_prefix: str = ""):
+    """FK of the policy chain. arm_prefix (two-arm robots): the other arm's chain, i.e. joint1, joint2 (lift, waist)
+    and <arm_prefix>joint3.. with the site <arm_prefix>tcp."""
     if robot == "franka":
         return TorchFrankaFK(m, prefix, device=device)
-    return TorchChainFK(m, [f"{prefix}joint{i + 1}" for i in range(arm_dof)], prefix + "tcp", device=device)
+    names = [f"{prefix}{arm_prefix if i >= 2 else ''}joint{i + 1}" for i in range(arm_dof)] if arm_prefix else \
+        [f"{prefix}joint{i + 1}" for i in range(arm_dof)]
+    return TorchChainFK(m, names, prefix + arm_prefix + "tcp", device=device)
 
 
 def mat_to_quat(R: torch.Tensor) -> torch.Tensor:

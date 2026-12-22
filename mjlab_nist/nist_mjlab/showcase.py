@@ -29,9 +29,51 @@ import numpy as np
 ROBOT_LABEL = {"rebot": "reBot B601-DM", "franka": "Franka Panda"}
 
 
+def robot_label(robot: str) -> str:
+    """'rebot@0.14' -> 'reBot B601-DM (board 10 cm farther)': variants name their base offset from the default."""
+    base, _, x = robot.partition("@")
+    lbl = ROBOT_LABEL.get(base, robot)
+    if x and base == "rebot":
+        from .robots.rebot import BASE_POS
+        lbl += f" (board {round((BASE_POS[0] - float(x)) * 100):g} cm farther)"
+    return lbl
+# named colours for --fixture-color (the target fixture: hole block, deep hole or gear base); the simulation's own
+# colour is blue (0.15 0.35 0.85)
+FIXTURE_COLORS = {"blue": (0.15, 0.35, 0.85), "green": (0.16, 0.62, 0.28), "white": (1.0, 1.0, 1.0)}
+# named colours for --board-color; the showcase default is light (0.74 0.75 0.77)
+BOARD_COLORS = {"light": (0.74, 0.75, 0.77), "grey": (0.42, 0.43, 0.46), "gray": (0.42, 0.43, 0.46)}
+
+
+def _rgba(spec, names, flag):
+    if not spec:
+        return None
+    rgb = names.get(spec.lower())
+    if rgb is None:
+        try:
+            rgb = tuple(float(v) for v in spec.replace(",", " ").split())
+        except ValueError:
+            rgb = ()
+        if len(rgb) != 3 or not all(0.0 <= v <= 1.0 for v in rgb):
+            raise SystemExit(f"{flag} expects {' / '.join(names)} or 'R G B' in 0..1, got {spec!r}")
+    return " ".join(f"{v:g}" for v in rgb) + " 1"
+
+
+def fixture_rgba(spec: str | None):
+    """'green' / 'blue' / 'white' / 'R G B' (0..1) -> an rgba string, or None (keep the simulation's colour)."""
+    return _rgba(spec, FIXTURE_COLORS, "--fixture-color")
+
+
+def board_rgba(spec: str | None):
+    """'grey' / 'light' / 'R G B' (0..1) -> an rgba string, or None (the showcase's light grey)."""
+    return _rgba(spec, BOARD_COLORS, "--board-color")
+
+
 # ----------------------------------------------------------------------------------------------------- scene
-def studio_xml(xml: str, width: int, height: int) -> str:
-    """The visual scene with showcase lighting and rendering quality (no change to bodies, joints or geometry)."""
+def studio_xml(xml: str, width: int, height: int, fixture_color: str | None = None,
+               board_color: str | None = None) -> str:
+    """The visual scene with showcase lighting and rendering quality (no change to bodies, joints or geometry).
+    `fixture_color` (an rgba string) recolours the target fixture, i.e. every geom of the body `fixture`;
+    `board_color` (an rgba string) the board."""
     root = ET.fromstring(xml)
 
     def child(parent, tag):
@@ -50,13 +92,19 @@ def studio_xml(xml: str, width: int, height: int) -> str:
                   rgb2="0.23 0.25 0.28", width="512", height="512")
     ET.SubElement(asset, "material", name="sc_floor", texture="sc_floor_tex", texrepeat="12 12", texuniform="true",
                   reflectance="0.12", specular="0.2", shininess="0.4")
-    ET.SubElement(asset, "material", name="sc_board", rgba="0.74 0.75 0.77 1", specular="0.25", shininess="0.5")
+    ET.SubElement(asset, "material", name="sc_board", rgba=board_color or "0.74 0.75 0.77 1", specular="0.25",
+                  shininess="0.5")
     wb = root.find("worldbody")
     for g in wb.findall("geom"):
         if g.get("name") == "table":
             g.attrib.pop("rgba", None); g.set("material", "sc_floor")
         elif g.get("name") == "board":
             g.attrib.pop("rgba", None); g.set("material", "sc_board")
+    if fixture_color:
+        for b in wb.iter("body"):
+            if b.get("name") == "fixture":
+                for g in b.iter("geom"):
+                    g.attrib.pop("material", None); g.set("rgba", fixture_color)
     light = {l.get("name"): l for l in wb.iter("light")}
     if "key" in light:
         light["key"].attrib.update(diffuse="0.62 0.61 0.58", specular="0.25 0.25 0.25")
@@ -134,17 +182,20 @@ def _board_corners(m, d):
     return np.array([d.geom_xpos[g] + R @ [x * sx, y * sy, sz] for x in (-1, 1) for y in (-1, 1)])
 
 
-def wide_view(m, pts, base, aspect, fovy=38.0, margin=0.94):
+def wide_view(m, pts, base, aspect, fovy=38.0, margin=0.94, top=0.0):
     """Three-quarter front view framing all `pts` (robot bodies over the episode, part, fixture): lookat at the
-    centre of their bounding box, distance the smallest that keeps every point inside `margin` of the frame."""
+    centre of their bounding box, distance the smallest that keeps every point inside `margin` of the frame.
+    top: fraction of the frame height kept free at the top (for a large clock): the points are fitted into the rest
+    and the lookat is raised so that they are centred in it."""
     lo, hi = pts.min(0), pts.max(0)
     c = 0.5 * (lo + hi)
     v = c[:2] - base[:2]
     az = math.degrees(math.atan2(v[1], v[0])) + 180.0 - 38.0          # facing the robot, 38 deg to its side
     el = -22.0
     f, r, u = _basis(az, el)
-    ty = math.tan(math.radians(fovy) / 2) * margin
-    tx = ty * aspect
+    T = math.tan(math.radians(fovy) / 2)
+    ty = T * margin * (1.0 - top)
+    tx = T * margin * aspect
     dist = 0.3
     for _ in range(200):                                             # grow until all points fit (orbit: +-8 deg)
         ok = True
@@ -157,6 +208,8 @@ def wide_view(m, pts, base, aspect, fovy=38.0, margin=0.94):
         if ok:
             break
         dist *= 1.03
+    if top > 0:
+        c = c + _basis(az + 3.0, el)[2] * T * top * dist              # scene centred below the free band
     return c, dist, az, el
 
 
@@ -218,7 +271,7 @@ def close_view(m, states, pq, dists=(0.2, 0.26)):
     return look, best[3], best[1], best[2]
 
 
-def plan_shots(m, ep, control_dt, close_s, aspect, near=0.06):
+def plan_shots(m, ep, control_dt, close_s, aspect, near=0.06, top=0.0):
     """(wide view, close-up view, close-up start time) of one episode; a view is (lookat, distance, azimuth,
     elevation) of a free camera."""
     import mujoco
@@ -230,7 +283,7 @@ def plan_shots(m, ep, control_dt, close_s, aspect, near=0.06):
         d.qpos[:] = q; mujoco.mj_forward(m, d)
         pts.append(d.xpos[1:].copy())
     pts.append(_board_corners(m, d))
-    wide = wide_view(m, np.concatenate(pts), _robot_base(m, d), aspect, float(m.vis.global_.fovy))
+    wide = wide_view(m, np.concatenate(pts), _robot_base(m, d), aspect, float(m.vis.global_.fovy), top=top)
     goal = Q[-1, pq:pq + 3]
     far = np.nonzero(np.linalg.norm(Q[:, pq:pq + 3] - goal, axis=1) > near)[0]
     t_near = (far[-1] + 1) * control_dt if len(far) else 0.0          # part stays within `near` of its goal after this
@@ -241,7 +294,7 @@ def plan_shots(m, ep, control_dt, close_s, aspect, near=0.06):
 
 # ----------------------------------------------------------------------------------------------------- overlay
 class Overlay:
-    def __init__(self, width, height):
+    def __init__(self, width, height, clock_scale=1.0):
         import matplotlib.font_manager as fm
         from PIL import ImageFont
         s = height / 1080.0
@@ -250,7 +303,8 @@ class Overlay:
         mono = fm.findfont(fm.FontProperties(family="DejaVu Sans Mono"))
         self.s, self.w, self.h = s, width, height
         self.f_title = ImageFont.truetype(bold, int(36 * s)); self.f_sub = ImageFont.truetype(reg, int(26 * s))
-        self.f_small = ImageFont.truetype(reg, int(21 * s)); self.f_mono = ImageFont.truetype(mono, int(26 * s))
+        self.cs = float(clock_scale)
+        self.f_small = ImageFont.truetype(reg, int(21 * s)); self.f_mono = ImageFont.truetype(mono, int(26 * s * self.cs))
         self.f_big = ImageFont.truetype(bold, int(64 * s)); self.f_badge = ImageFont.truetype(bold, int(28 * s))
 
     def caption(self, img, robot, label, family, shot, t, t_end, success):
@@ -271,16 +325,31 @@ class Overlay:
             dr.text((x0 + pad + int(6 * s), y), txt, font=f, fill=col); y += hh + gap
         tt = f"t = {min(t, t_end):5.2f} s"
         tw = dr.textlength(tt, font=self.f_mono)
+        cs, cp = self.cs, int(18 * s * self.cs)                  # clock size factor and padding
         bx1, by0 = self.w - int(40 * s), int(36 * s)
-        dr.rounded_rectangle([bx1 - tw - 2 * pad, by0, bx1, by0 + int(52 * s)], radius=int(10 * s), fill=(12, 14, 17, 165))
-        dr.text((bx1 - tw - pad, by0 + int(11 * s)), tt, font=self.f_mono, fill=(255, 255, 255, 255))
+        dr.rounded_rectangle([bx1 - tw - 2 * cp, by0, bx1, by0 + int(52 * s * cs)], radius=int(10 * s * cs),
+                             fill=(12, 14, 17, 165))
+        dr.text((bx1 - tw - cp, by0 + int(11 * s * cs)), tt, font=self.f_mono, fill=(255, 255, 255, 255))
         if t >= t_end:
             msg = f"✓  Inserted in {t_end:.2f} s" if success else "Not inserted"
             mw = dr.textlength(msg, font=self.f_badge)
             col = (46, 160, 67, 230) if success else (200, 60, 50, 230)
-            by = by0 + int(66 * s)
+            by = by0 + int(52 * s * cs) + int(14 * s)
             dr.rounded_rectangle([bx1 - mw - 2 * pad, by, bx1, by + int(54 * s)], radius=int(10 * s), fill=col)
             dr.text((bx1 - mw - pad, by + int(10 * s)), msg, font=self.f_badge, fill=(255, 255, 255, 255))
+        return Image.alpha_composite(img.convert("RGBA"), layer).convert("RGB")
+
+    def tag(self, img, text, divider=True):
+        """A small label at the top left (and a dark divider along the right edge) of a view."""
+        from PIL import Image, ImageDraw
+        s = self.s
+        layer = Image.new("RGBA", img.size, (0, 0, 0, 0)); dr = ImageDraw.Draw(layer)
+        pad, x0, y0 = int(16 * s), int(28 * s), int(36 * s)
+        tw = dr.textlength(text, font=self.f_sub)
+        dr.rounded_rectangle([x0, y0, x0 + tw + 2 * pad, y0 + int(48 * s)], radius=int(10 * s), fill=(12, 14, 17, 165))
+        dr.text((x0 + pad, y0 + int(9 * s)), text, font=self.f_sub, fill=(255, 255, 255, 255))
+        if divider:
+            dr.rectangle([self.w - int(4 * s), 0, self.w, self.h], fill=(12, 14, 17, 255))
         return Image.alpha_composite(img.convert("RGBA"), layer).convert("RGB")
 
     def title_card(self, img, title, subtitle):
@@ -302,9 +371,22 @@ def _fade(frame, k, n, fade):
     return frame if a >= 1.0 else (frame.astype(np.float32) * a).astype(np.uint8)
 
 
+def zoom_distance(task: str) -> float:
+    """Camera distance of the zoomed-in view: the gear base is wider than the peg and rod fixtures."""
+    return 0.30 if task.startswith("G") else 0.22
+
+
 def render_showcase(clips, out, control_dt, width=1920, height=1080, fps=50, slow=0.3, close_s=1.2,
-                    title=None, subtitle=None, wide_speed=0.5, hold_wide=0.6, hold_close=1.2):
-    """clips: episodes from `record` (one per clip). Writes one H.264 MP4."""
+                    title=None, subtitle=None, wide_speed=0.5, hold_wide=0.6, hold_close=1.2, fixture_color=None,
+                    panel=None, panel_width=0, headings=None, zoom_width=0, board_color=None, clock_scale=1.0,
+                    notes=None):
+    """clips: episodes from `record` (one per clip). Writes one H.264 MP4.
+    panel: optional callable (clip index, simulated time) -> uint8 (height, panel_width, 3), placed right of the 3D
+    view, which is then width - panel_width wide. headings: optional caption heading per clip (default: the robot).
+    zoom_width > 0: the wide shot gets a zoomed-in view, zoom_width wide, left of the main view: the main camera's
+    (orbiting) direction, closer (zoom_distance), centred on the part's centre of mass (smoothed); the close-up
+    shot keeps the whole width. board_color / fixture_color: rgba strings; clock_scale: size of the clock.
+    notes: optional per-clip text put in front of the shot line of the caption."""
     import imageio.v2 as imageio
     import mujoco
     from PIL import Image
@@ -314,52 +396,111 @@ def render_showcase(clips, out, control_dt, width=1920, height=1080, fps=50, slo
     writer = imageio.get_writer(out, fps=fps, codec="libx264", quality=None, macro_block_size=8,
                                 ffmpeg_params=["-crf", "17", "-preset", "slow", "-pix_fmt", "yuv420p",
                                                "-movflags", "+faststart"])
-    ov = Overlay(width, height)
+    fw = width - (panel_width if panel is not None else 0)          # the 3D area: title card and close-up shot
+    zw = int(zoom_width)
+    mw = fw - zw                                                     # main view of the wide shot
+    ov, ov_full = Overlay(mw, height, clock_scale), Overlay(fw, height, clock_scale)
+    ov_card, ov_zoom = Overlay(width, height), (Overlay(zw, height) if zw else None)
+    top = 0.0 if clock_scale <= 1 else min(0.3, (36 + 52 * clock_scale + 12) / 1080)   # wide shot: free band for the clock
     models = {}
     fade = int(0.25 * fps)
     n_frames = 0
     for ci, ep in enumerate(clips):
         t_name, robot = ep["task"], ep.get("robot", "franka")
         if (t_name, robot) not in models:
-            m = mujoco.MjModel.from_xml_string(studio_xml(get_robot(robot).build_xml(t_name, visual=True), width, height))
-            models[(t_name, robot)] = (m, mujoco.MjData(m), mujoco.Renderer(m, height, width))
-        m, d, r = models[(t_name, robot)]
+            m = mujoco.MjModel.from_xml_string(studio_xml(get_robot(robot).build_xml(t_name, visual=True), fw, height,
+                                                          fixture_color, board_color))
+            rs = {"full": mujoco.Renderer(m, height, fw)}
+            rs["main"] = mujoco.Renderer(m, height, mw) if zw else rs["full"]
+            if zw:
+                rs["zoom"] = mujoco.Renderer(m, height, zw)
+            models[(t_name, robot)] = (m, mujoco.MjData(m), rs)
+        m, d, rs = models[(t_name, robot)]
         pq, Q, K = ep.get("part_qpos", 9), ep["qpos"], ep["steps"]
         t_end = K * control_dt
-        (look, dist, az, el), (look_c, dist_c, az_c, el_c), t0 = plan_shots(m, ep, control_dt, close_s, width / height)
-        label, robot_lbl = part_label(t_name), ROBOT_LABEL.get(robot, robot)
+        (look, dist, az, el), (look_c, dist_c, az_c, el_c), t0 = plan_shots(m, ep, control_dt, close_s, mw / height,
+                                                                            top=top)
+        label, robot_lbl = part_label(t_name), robot_label(robot)
+        if headings is not None:
+            robot_lbl = headings[ci]
+        P = None
+        if zw:                                    # the zoom follows the part's centre of mass (smoothed over 3 steps)
+            jf = [j for j in range(m.njnt) if m.jnt_qposadr[j] == pq and m.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE]
+            P = []
+            for q in Q:
+                d.qpos[:] = q; mujoco.mj_kinematics(m, d)
+                P.append(d.xipos[m.jnt_bodyid[jf[0]]].copy() if jf else q[pq:pq + 3].copy())
+            P = np.pad(np.asarray(P), ((1, 1), (0, 0)), mode="edge")
+            P = np.stack([np.convolve(P[:, j], np.ones(3) / 3, mode="valid") for j in range(3)], 1)
 
-        def frame(t_sim, cam):
+        def side(img, t_sim, ci=ci):
+            img = np.asarray(img)
+            return img if panel is None else np.concatenate([img, panel(ci, t_sim)], 1)
+
+        def frame(t_sim, cam, view="main"):
             d.qpos[:] = interp_qpos(Q, t_sim / control_dt, pq)
             mujoco.mj_forward(m, d)
-            r.update_scene(d, camera=cam)
-            return Image.fromarray(r.render())
+            rs[view].update_scene(d, camera=cam)
+            return Image.fromarray(rs[view].render())
+
+        def with_zoom(img, t_sim, cam, P=P, t_name=t_name):
+            """[zoomed-in view | main view]; d still holds the state of t_sim (frame() was just called)."""
+            if not zw:
+                return np.asarray(img)
+            u = min(max(t_sim / control_dt, 0.0), len(P) - 1.0)
+            i = min(int(u), max(len(P) - 2, 0)); f = u - i
+            j = min(i + 1, len(P) - 1)
+            zc = _cam((1 - f) * P[i] + f * P[j], zoom_distance(t_name), cam.azimuth, cam.elevation)
+            rs["zoom"].update_scene(d, camera=zc)
+            z = ov_zoom.tag(Image.fromarray(rs["zoom"].render()), "Zoom")
+            return np.concatenate([np.asarray(z), np.asarray(img)], 1)
 
         if ci == 0 and title:
-            card = ov.title_card(frame(0.0, _cam(look, dist, az, el)), title, subtitle or "")
+            wcam = _cam(look, dist, az, el)
+            base = with_zoom(frame(0.0, wcam), 0.0, wcam)
+            card = ov_card.title_card(Image.fromarray(side(base, 0.0)), title, subtitle or "")
             n = int(2.2 * fps)
             for k in range(n):
                 writer.append_data(_fade(np.asarray(card), k, n, fade)); n_frames += 1
-        # wide shot: the whole episode at wide_speed, slow orbit
+        # wide shot: the whole episode at wide_speed, slow orbit (and the zoomed-in view, if any)
         n = int((t_end / wide_speed + hold_wide) * fps)
         wide_lbl = "real time" if wide_speed == 1 else f"{wide_speed:g}x speed"
+        note = f"{notes[ci]}  ·  " if notes else ""
         for k in range(n):
             t_sim = k / fps * wide_speed
             cam = _cam(look, dist, az - 8.0 + 22.0 * k / max(n - 1, 1), el)
-            img = ov.caption(frame(t_sim, cam), robot_lbl, label, ep["family"], wide_lbl, t_sim, t_end, ep["success"])
-            writer.append_data(_fade(np.asarray(img), k, n, fade)); n_frames += 1
-        # close-up: the end of the episode again, in slow motion
+            img = ov.caption(frame(t_sim, cam), robot_lbl, label, ep["family"], note + wide_lbl, t_sim, t_end,
+                             ep["success"])
+            writer.append_data(_fade(side(with_zoom(img, t_sim, cam), t_sim), k, n, fade)); n_frames += 1
+        # close-up: the end of the episode again, in slow motion, over the whole 3D area
         n = int(((t_end - t0) / slow + hold_close) * fps)
         for k in range(n):
             t_sim = t0 + k / fps * slow
             cam = _cam(look_c, dist_c, az_c - 8.0 * k / max(n - 1, 1), el_c)
-            img = ov.caption(frame(t_sim, cam), robot_lbl, label, ep["family"], f"close-up  ·  {slow:g}x slow motion",
-                             t_sim, t_end, ep["success"])
-            writer.append_data(_fade(np.asarray(img), k, n, fade)); n_frames += 1
+            img = ov_full.caption(frame(t_sim, cam, "full"), robot_lbl, label, ep["family"],
+                                  f"{note}close-up  ·  {slow:g}x slow motion", t_sim, t_end, ep["success"])
+            writer.append_data(_fade(side(img, t_sim), k, n, fade)); n_frames += 1
     writer.close()
-    for _, _, r in models.values():
-        r.close()
+    for _, _, rs in models.values():
+        for r in {id(r): r for r in rs.values()}.values():
+            r.close()
     return n_frames / fps
+
+
+def save_episodes(path, episodes, control_dt, robot):
+    """The chosen episodes (qpos trajectories + outcomes) as .npz, so that a video can be re-rendered (restyled) from
+    the same episodes: the GPU rollouts are not bit-reproducible."""
+    meta = [dict(task=e["task"], family=e["family"], success=bool(e["success"]), safety=bool(e.get("safety", False)),
+                 steps=int(e["steps"]), robot=e.get("robot", robot), part_qpos=int(e.get("part_qpos", 9)))
+            for e in episodes]
+    np.savez_compressed(path, meta=np.array(json.dumps(dict(control_dt=control_dt, robot=robot, episodes=meta))),
+                        **{f"qpos_{i}": e["qpos"] for i, e in enumerate(episodes)})
+
+
+def load_episodes(path):
+    z = np.load(path, allow_pickle=False)
+    meta = json.loads(str(z["meta"]))
+    return [dict(e, qpos=z[f"qpos_{i}"]) for i, e in enumerate(meta["episodes"])], meta["control_dt"], meta["robot"]
 
 
 def cmd_showcase(a):
@@ -367,6 +508,11 @@ def cmd_showcase(a):
     from .evaluate import default_bank_dir
     from .visualize import record
 
+    if a.episodes:
+        episodes, dt, robot = load_episodes(a.episodes)
+        return _render_cmd(a, episodes, dt, robot)
+    if not a.clip:
+        raise SystemExit("give --clip POLICY:TASK (repeatable) or --episodes FILE")
     clips = []
     for c in a.clip:
         pol, _, task = c.rpartition(":")
@@ -385,10 +531,17 @@ def cmd_showcase(a):
             ok = sorted((e for e in mine if e["success"]), key=lambda e: e["steps"])
             chosen[(pol, t)] = ok[len(ok) // 2] if ok else mine[0]       # the median-length success
     episodes = [chosen[c] for c in clips]
-    title = None if a.no_title_card else (a.title or f"{ROBOT_LABEL.get(robot, robot)}  ·  NIST assembly")
+    if a.save_episodes:
+        save_episodes(a.save_episodes, episodes, dt, robot)
+    return _render_cmd(a, episodes, dt, robot)
+
+
+def _render_cmd(a, episodes, dt, robot):
+    title = None if a.no_title_card else (a.title or f"{robot_label(robot)}  ·  NIST assembly")
     subtitle = a.subtitle or "PPO policies trained in MuJoCo Warp (mjlab)  ·  learned pick, transport and insertion"
     secs = render_showcase(episodes, a.out, dt, a.width, a.height, a.fps, a.slow, a.close_s, title, subtitle,
-                           a.wide_speed)
+                           a.wide_speed, fixture_color=fixture_rgba(a.fixture_color), zoom_width=a.zoom_width,
+                           board_color=board_rgba(a.board_color), clock_scale=a.clock_scale)
     print(json.dumps(dict(out=str(a.out), seconds=round(secs, 1),
                           clips=[(e["task"], e["family"], e["success"], round(e["steps"] * dt, 2)) for e in episodes])))
 
@@ -396,7 +549,9 @@ def cmd_showcase(a):
 def add_parser(sub):
     s = sub.add_parser("showcase", help="polished 1080p video: per clip a wide shot of the episode and a slow-motion "
                                         "close-up of the insertion")
-    s.add_argument("--clip", action="append", required=True, help="POLICY:TASK, repeatable; one episode each, in order")
+    s.add_argument("--clip", action="append", default=[], help="POLICY:TASK, repeatable; one episode each, in order")
+    s.add_argument("--episodes", default=None, help="render the episodes saved by --save-episodes (no rollout)")
+    s.add_argument("--save-episodes", default=None, help="also save the chosen episodes (.npz) for re-rendering")
     s.add_argument("--family", default="loose", help="reset family of the starts (loose / pickup / inhand / partial / near)")
     s.add_argument("--candidates", type=int, default=8,
                    help="episodes rolled out per clip; the successful one of median length is shown")
@@ -413,5 +568,12 @@ def add_parser(sub):
     s.add_argument("--title", default=None)
     s.add_argument("--subtitle", default=None)
     s.add_argument("--no-title-card", action="store_true")
+    s.add_argument("--fixture-color", default=None,
+                   help="colour of the target fixture: green / blue / white / 'R G B' in 0..1 (default: the "
+                        "simulation's blue)")
+    s.add_argument("--board-color", default=None, help="colour of the board: grey / light / 'R G B' (default: light)")
+    s.add_argument("--zoom-width", type=int, default=0,
+                   help="width of a zoomed-in view of the part left of the main view in the wide shot (0: none)")
+    s.add_argument("--clock-scale", type=float, default=1.0, help="size of the time counter (1: default)")
     s.add_argument("--out", required=True)
     return s
