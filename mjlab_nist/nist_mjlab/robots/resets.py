@@ -7,7 +7,10 @@ Changes for robots other than the Franka (none apply to the Franka):
   * a loose start is kept only if the settled part has a downward grasp the robot can reach (the Franka reaches the
     whole board; a smaller arm may not, and an unreachable part would be an impossible episode);
   * two-arm robots (R1D): the task's working arm ("@L": left) is generated in its own view of the model
-    (robots.r1d), and `_set` holds the other arm at RobotSpec.hold_q with its gripper closed.
+    (robots.r1d), and `_set` holds the other arm at RobotSpec.hold_q with its gripper closed;
+  * two-arm robots at a finer timestep than the default (gears: 0.0005 s instead of 0.0025 s): every settle gets the
+    same simulated time as at the default timestep (step budgets and the stable-step count scaled by 5). The original
+    counts give the R1D 0.1 s, too short for its arm to come to rest, and ~95 % of the gear starts were thrown away.
 """
 from __future__ import annotations
 
@@ -17,6 +20,7 @@ import mujoco
 import numpy as np
 
 from assembly_policy.sim import resets as _orig
+from assembly_policy.sim.scene import PhysicsConfig
 
 from . import RobotSpec, for_task, get_robot, use_robot_for_resets
 
@@ -47,6 +51,12 @@ class RobotResetGenerator(_orig.ResetGenerator):
                 gc=aid(f"{pre}actuator{self.n_arm + 1}"), val=np.asarray(robot.hold_q, float))
             assert len(self.hold["val"]) == self.n_arm - 2 and min(self.hold["q"]) >= 0 and min(self.hold["c"]) >= 0
             assert list(self.hold["c"]) == list(range(self.n_arm + 1, 2 * self.n_arm - 1))
+        self.settle_scale = 1
+        if robot.dual:
+            self.settle_scale = max(1, int(round(PhysicsConfig().timestep / self.m.opt.timestep)))
+            if self.settle_scale > 1:
+                self.rcfg = dataclasses.replace(self.rcfg, stable_steps=self.rcfg.stable_steps * self.settle_scale,
+                                                settle_max_steps=self.rcfg.settle_max_steps * self.settle_scale)
         assert len(self.ix.arm_qpos) == self.n_arm and \
             self.m.nu == self.n_arm + 1 + (self.n_arm - 1 if robot.dual else 0)
 
@@ -66,6 +76,11 @@ class RobotResetGenerator(_orig.ResetGenerator):
             d.ctrl[h["c"]] = h["val"]
             d.ctrl[h["gc"]] = 0.0
         mujoco.mj_forward(self.m, d)
+
+    def _settle(self, max_steps=None, part_free=True):
+        if max_steps is not None:
+            max_steps = max_steps * self.settle_scale
+        return super()._settle(max_steps, part_free)
 
     def loose(self):
         if self.robot.name == "franka":

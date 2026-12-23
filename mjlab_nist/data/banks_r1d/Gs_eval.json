@@ -1,0 +1,43 @@
+{
+ "robot": "r1d",
+ "task": "Gs",
+ "split": "eval",
+ "per_family": 128,
+ "families": [
+  "loose",
+  "pickup",
+  "inhand",
+  "partial",
+  "near"
+ ],
+ "fine_families": "gear+nut",
+ "stats": {
+  "loose": {
+   "n": 128,
+   "attempts": 128,
+   "cpu_s": 115.8
+  },
+  "pickup": {
+   "n": 128,
+   "attempts": 208,
+   "cpu_s": 374.1
+  },
+  "inhand": {
+   "n": 128,
+   "attempts": 128,
+   "cpu_s": 25.799999999999994
+  },
+  "partial": {
+   "n": 128,
+   "attempts": 131,
+   "cpu_s": 188.00000000000003
+  },
+  "near": {
+   "n": 128,
+   "attempts": 128,
+   "cpu_s": 14.299999999999997
+  }
+ },
+ "wall_s": 46.0,
+ "workers": 20
+}
